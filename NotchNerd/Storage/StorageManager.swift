@@ -84,7 +84,33 @@ final class StorageManager: ObservableObject {
     private var lastLowSpaceToast: Date?
     private let queue = DispatchQueue(label: "notchnerd.storage", qos: .utility)
 
-    private init() {}
+    private init() { categories = Self.loadCache() }
+
+    // MARK: Cache (so the tab opens on the last numbers, even right after launch)
+
+    nonisolated private static let cacheKey = "storageCategoryCache"
+
+    nonisolated private static func saveCache(_ cats: [StorageCategory]) {
+        var dict: [String: Any] = [:]
+        for c in cats {
+            guard let b = c.bytes else { continue }
+            dict[c.id.rawValue] = ["bytes": NSNumber(value: b), "detail": c.detail]
+        }
+        UserDefaults.standard.set(dict, forKey: cacheKey)
+    }
+
+    nonisolated private static func loadCache() -> [StorageCategory] {
+        let dict = UserDefaults.standard.dictionary(forKey: cacheKey) ?? [:]
+        let cats = StorageCategory.ID.allCases.map { id -> StorageCategory in
+            var c = StorageCategory(id: id)
+            if let e = dict[id.rawValue] as? [String: Any] {
+                c.bytes = (e["bytes"] as? NSNumber)?.int64Value
+                c.detail = e["detail"] as? String ?? ""
+            }
+            return c
+        }
+        return cats.sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
+    }
 
     var reclaimableBytes: Int64 {
         categories.compactMap(\.bytes).reduce(0, +)
@@ -141,18 +167,20 @@ final class StorageManager: ObservableObject {
         guard !scanning else { return }
         scanning = true
         refreshFreeSpace()
-        categories = StorageCategory.ID.allCases.map { StorageCategory(id: $0) }
+        // Keep the last numbers on screen while measuring; each row updates as it finishes.
         let idleDays = Defaults[.storageIdleDays]
         let roots = Self.projectRoots()
         let group = DispatchGroup()
         for id in StorageCategory.ID.allCases {
             group.enter()
-            queue.async {
+            // Categories are independent; measure them side by side, not one after another.
+            DispatchQueue.global(qos: .utility).async {
                 let measured = Self.measure(id, idleDays: idleDays, roots: roots)
                 DispatchQueue.main.async {
                     if let i = self.categories.firstIndex(where: { $0.id == id }) {
                         self.categories[i] = measured
                     }
+                    Self.saveCache(self.categories)
                     group.leave()
                 }
             }
@@ -226,7 +254,9 @@ final class StorageManager: ObservableObject {
         switch id {
         case .nodeModules:
             // Idle projects: measured by ProjectParking so the row and the review list agree.
-            let found = ProjectParking.findIdle(idleDays: idleDays, roots: ProjectParking.roots()).filter { !$0.inUse }
+            let all = ProjectParking.findIdle(idleDays: idleDays, roots: ProjectParking.roots())
+            Task { @MainActor in ProjectParking.shared.adopt(all) }
+            let found = all.filter { !$0.inUse }
             cat.bytes = found.map(\.bytes).reduce(0, +)
             cat.detail = found.isEmpty ? "" : "\(found.count) project\(found.count == 1 ? "" : "s")"
         case .docker:

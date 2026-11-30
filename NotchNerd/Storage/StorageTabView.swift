@@ -160,7 +160,7 @@ struct StorageTabView: View {
         let disabled = (cat.bytes ?? 0) == 0 && parking.parked.isEmpty
         return Button(action: {
             withAnimation(.smooth(duration: 0.2)) { showingProjects = true }
-            parking.scan()
+            parking.scanIfStale()
         }) {
             Text("Review")
                 .font(.caption.weight(.medium))

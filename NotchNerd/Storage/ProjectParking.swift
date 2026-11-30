@@ -63,6 +63,23 @@ final class ProjectParking: ObservableObject {
 
     // MARK: Scan
 
+    private(set) var lastScan: Date?
+
+    /// Called by the Storage tab's own scan so Review opens on the numbers it already has.
+    func adopt(_ found: [IdleProject]) {
+        idle = found
+        lastScan = Date()
+    }
+
+    /// Review: reuse a scan from the last 10 minutes, otherwise measure again.
+    func scanIfStale() {
+        if let last = lastScan, Date().timeIntervalSince(last) < 600 {
+            parked = Self.pruneRegistry(Self.loadRegistry())
+            return
+        }
+        scan()
+    }
+
     func scan(completion: (() -> Void)? = nil) {
         guard !scanning else { return }
         scanning = true
@@ -73,6 +90,7 @@ final class ProjectParking: ObservableObject {
             let registry = Self.pruneRegistry(Self.loadRegistry())
             DispatchQueue.main.async {
                 self.idle = found
+                self.lastScan = Date()
                 self.parked = registry
                 self.scanning = false
                 completion?()
@@ -160,25 +178,34 @@ final class ProjectParking: ObservableObject {
     nonisolated static func findIdle(idleDays: Int, roots: [String]) -> [IdleProject] {
         let busyDirs = processWorkingDirectories()
         let fm = FileManager.default
-        var projects: [IdleProject] = []
+        var candidates: [String] = []
         for root in roots {
             let children = (try? fm.contentsOfDirectory(atPath: root)) ?? []
             for child in children where !child.hasPrefix(".") {
                 let path = "\(root)/\(child)"
                 var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
-                let removable = rebuildableDirs(in: path)
-                guard !removable.isEmpty else { continue }
-                guard !recentlyChanged(path, days: idleDays) else { continue }
-                let bytes = duBytes(removable)
-                guard bytes >= 20_000_000 else { continue }   // not worth a row
-                let inUse = busyDirs.contains { $0 == path || $0.hasPrefix(path + "/") }
-                projects.append(IdleProject(path: path, removable: removable, bytes: bytes,
-                                            lastTouched: lastTouched(path), inUse: inUse,
-                                            restore: restoreCommands(for: path, removable: removable)))
+                if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue { candidates.append(path) }
             }
         }
-        return projects.sorted { $0.bytes > $1.bytes }
+        // Each project is independent and mostly waits on find/du, so measure several at once.
+        // The cheap "changed recently?" check (stops at the first hit) runs first, so active
+        // projects never pay for the du.
+        var slots = [IdleProject?](repeating: nil, count: candidates.count)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: candidates.count) { i in
+            let path = candidates[i]
+            guard !recentlyChanged(path, days: idleDays) else { return }
+            let removable = rebuildableDirs(in: path)
+            guard !removable.isEmpty else { return }
+            let bytes = cachedDuBytes(removable)
+            guard bytes >= 20_000_000 else { return }   // not worth a row
+            let inUse = busyDirs.contains { $0 == path || $0.hasPrefix(path + "/") }
+            let project = IdleProject(path: path, removable: removable, bytes: bytes,
+                                      lastTouched: lastTouched(path), inUse: inUse,
+                                      restore: restoreCommands(for: path, removable: removable))
+            lock.lock(); slots[i] = project; lock.unlock()
+        }
+        return slots.compactMap { $0 }.sorted { $0.bytes > $1.bytes }
     }
 
     nonisolated static func rebuildableDirs(in project: String) -> [String] {
@@ -348,6 +375,29 @@ final class ProjectParking: ObservableObject {
         }
         if kept.count != entries.count { saveRegistry(kept) }
         return kept
+    }
+
+    /// du is the slow part (hundreds of thousands of small files), and an idle project's folders
+    /// don't change, so sizes are remembered per folder until its modification date moves.
+    nonisolated(unsafe) private static var sizeCache: [String: (Date, Int64)] = [:]
+    nonisolated private static let sizeLock = NSLock()
+
+    nonisolated static func cachedDuBytes(_ paths: [String]) -> Int64 {
+        var total: Int64 = 0
+        var missing: [String] = []
+        for p in paths {
+            let mtime = (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date
+            sizeLock.lock(); let hit = sizeCache[p]; sizeLock.unlock()
+            if let mtime, let hit, hit.0 == mtime { total += hit.1 } else { missing.append(p) }
+        }
+        for p in missing {
+            let bytes = duBytes([p])
+            if let mtime = (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date {
+                sizeLock.lock(); sizeCache[p] = (mtime, bytes); sizeLock.unlock()
+            }
+            total += bytes
+        }
+        return total
     }
 
     nonisolated private static func duBytes(_ paths: [String]) -> Int64 {
